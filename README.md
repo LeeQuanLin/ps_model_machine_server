@@ -1,6 +1,6 @@
-# Photoshop 样机工作台
+# Photoshop 样机服务端
 
-v2 以产品为单位组织出图。工作台提供「产品列表」「导出记录」「任务队列」「日志」和「输出图管理」。Celery 通过 Redis 接收出图任务，在 Windows 桌面会话中调用 Photoshop，对 PSD／PSB 工作副本出图。ZIP 打包由 API 进程的后台队列处理。上一版源码位于 [version/v1](version/v1/)。
+本仓库提供 Windows 端的无界面 API 服务与 Photoshop 出图 Worker，供独立客户端（如 Rust 桌面端）调用。Celery 通过 Redis 接收出图任务，在 Windows 桌面会话中调用 Photoshop，对 PSD／PSB 工作副本出图；ZIP 打包由 API 进程的后台队列处理。上一版含 Web 界面的源码位于 [version/v1](version/v1/)。
 
 ## Windows 单机启动
 
@@ -12,7 +12,7 @@ FastAPI、Celery worker 和 Photoshop 运行在同一台 Windows 电脑上。Red
 .\start-studio.ps1
 ```
 
-脚本验证 Redis 连接和 Photoshop COM，每次运行都会完整重启本项目的 API 和 worker，再在后台启动新进程。正在出图的 worker 会先完成当前任务再退出，最多等待 180 秒。新启动的 API 监听 `0.0.0.0:8765`。本机访问 `http://127.0.0.1:8765/`，局域网设备访问 `http://<Windows电脑的局域网IP>:8765/`。启动日志保存在 `data/studio/logs/`。worker 出图期间请保持 Windows 用户处于登录状态。
+脚本验证 Redis 连接和 Photoshop COM，每次运行都会完整重启本项目的 API 和 worker，再在后台启动新进程。正在出图的 worker 会先完成当前任务再退出，最多等待 180 秒。新启动的 API 监听 `0.0.0.0:8765`，探活接口为 `GET /health`。本机客户端连接 `http://127.0.0.1:8765`，局域网客户端连接输出的 `LAN API URL`。启动日志保存在 `data/studio/logs/`。worker 出图期间请保持 Windows 用户处于登录状态。
 
 侧边栏底部显示数据目录所在磁盘的「磁盘空间」总容量，并用进度条表示可用空间；「已占用」是项目数据目录（`data/studio`）的实际大小，不是整个磁盘的已用空间。单位按大小自动使用 MB/GB/TB；连接后每分钟刷新一次，删除输出图后会立即刷新。
 
@@ -51,7 +51,22 @@ CELERY_BROKER_URL=redis://127.0.0.1:6379/0
 .\.venv\Scripts\python -m celery -A app.worker:celery worker --pool=solo --concurrency=1 -l INFO
 ```
 
-打开 `http://127.0.0.1:8765/`，点击「连接工作台」输入令牌。页面将令牌保存在当前标签页的会话存储中。API 文档位于 `/docs`，业务接口使用 `Authorization: Bearer <令牌>`。
+API 文档位于 `http://127.0.0.1:8765/docs`，健康检查为免鉴权的 `GET /health`，所有 `/api/*` 业务接口使用 `Authorization: Bearer <令牌>`。
+
+### 全局可替换图层配置
+
+服务端通过 `templates/layers.json`（可通过 `.env` 中的 `LAYER_CONFIG_PATH` 指定其他路径）统一定义所有样机共用的可替换图层，支持直接编辑 JSON 文件或通过 `GET /api/layers`、`PUT /api/layers` 读写，保存后立即生效。客户端启动时可调用 `GET /api/config` 一次性获取模板列表、详情页模板、图层定义、单图上限和切片高度。
+
+如果 `templates/layers.json` 尚不存在，服务端会自动回退到内置默认配置（`a_side` / `b_side` / `pillow` / `background`，其中 `b_side` 预设色沿用 `.env` 中的 `B_SIDE_PRESET_COLORS`）。
+
+提交 SKU（`POST /api/products/{product_id}/skus/{sku_id}`）使用 `multipart/form-data`：
+
+- `sku_name`：SKU 名称
+- `template`：`random`、`sequential` 或具体模板相对路径
+- `colors`：JSON 对象，按图层 `key` 传 `#RRGGBB` 色值（例如 `{"b_side": "#a4b6c9", "background": "#eeeae3"}`）
+- `file:<key>`：按图层 `key` 上传对应图片文件（例如 `file:a_side`、`file:pillow`）
+
+提交时服务端会把当时的图层配置快照写入任务，后续修改 `layers.json` 不影响已排队的任务。
 
 ## 产品出图
 

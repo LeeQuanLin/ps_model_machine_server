@@ -33,19 +33,29 @@ RENDER_SCRIPT = r"""
     }
 
     function findTarget(objects, pair) {
-        var name = pair.name;
-        var matches = [], choices = [], paths = [];
-        for (var i = 0; i < objects.length; i++) {
-            var item = objects[i];
-            if (!pair.color && item.layer.kind !== LayerKind.SMARTOBJECT) continue;
-            if (item.layer.name === name || item.path === name) {
-                matches.push(item);
-                paths.push(item.path);
-            }
-            choices.push(item.path);
+        var names = [pair.name];
+        if (pair.aliases && pair.aliases.length) {
+            for (var a = 0; a < pair.aliases.length; a++) names.push(pair.aliases[a]);
+        } else if (job.skipMissing && pair.name === "枕套") {
+            names.push("枕头");
         }
-        if (!matches.length && job.skipMissing && name === "枕套")
-            return findTarget(objects, {name: "枕头"});
+        var matches = [], choices = [], paths = [];
+        for (var nIndex = 0; nIndex < names.length; nIndex++) {
+            var name = names[nIndex];
+            matches = [];
+            choices = [];
+            paths = [];
+            for (var i = 0; i < objects.length; i++) {
+                var item = objects[i];
+                if (!pair.color && item.layer.kind !== LayerKind.SMARTOBJECT) continue;
+                if (item.layer.name === name || item.path === name) {
+                    matches.push(item);
+                    paths.push(item.path);
+                }
+                choices.push(item.path);
+            }
+            if (matches.length) break;
+        }
         if (!matches.length && job.skipMissing) return null;
         if (!matches.length) throw Error("找不到智能对象。可选图层：" + choices.join("、"));
         if (matches.length > 1 && job.skipMissing) {
@@ -307,7 +317,7 @@ def transparent_path(output):
     return output.with_name(output.stem + "-透明图.png")
 
 
-def render(template, output, pairs, *, colors=None, skip_missing=False, on_processed=None,
+def render(template, output, pairs, *, colors=None, aliases=None, skip_missing=False, on_processed=None,
            on_photoshop_start=None, export_mockup=True, export_subject=True):
     # Photoshop opens private working copies even if the originals are already open.
     with tempfile.TemporaryDirectory(prefix="mockup_", dir=output.parent) as temp:
@@ -322,7 +332,8 @@ def render(template, output, pairs, *, colors=None, skip_missing=False, on_proce
             if image not in inputs:
                 inputs[image] = folder / f"art{index}{image.suffix.lower()}"
                 shutil.copyfile(image, inputs[image])
-            tasks.append({"name": name, "input": str(inputs[image]), "color": (colors or {}).get(name),
+            tasks.append({"name": name, "aliases": list((aliases or {}).get(name, ())),
+                          "input": str(inputs[image]), "color": (colors or {}).get(name),
                           "replacement": str(folder / f"replacement{index}.psd")})
 
         job = {"template": str(template_copy), "pairs": tasks, "output": str(staged),

@@ -140,28 +140,56 @@ def run_job(job, folder):
     with TemporaryDirectory(dir=folder) as tmp:
         work = Path(tmp)
         pairs = []
-        for name in ("A面", "B面", "枕套", "背景"):
-            if name in settings["colors"]:
-                color = settings["colors"][name]
-                image = work / (color[1:] + ".png")
-                Image.new("RGB", (32, 32), color).save(image)
-            elif name in settings["images"]:
-                image = inputs / settings["images"][name]
-            else:
-                continue
-            pairs.append((name, image))
+        colors = {}
+        aliases = {}
+        labels = {}
+        if "layers" in settings:
+            for item in settings["layers"]:
+                target = item["target"]
+                labels[target] = item.get("label") or target
+                if item.get("aliases"):
+                    aliases[target] = item["aliases"]
+                if item["kind"] == "color":
+                    color = item["color"]
+                    colors[target] = color
+                    image = work / (color[1:] + ".png")
+                    if not image.exists():
+                        Image.new("RGB", (32, 32), color).save(image)
+                else:
+                    image = inputs / item["file"]
+                pairs.append((target, image))
+        else:
+            colors = settings.get("colors", {})
+            for name in ("A面", "B面", "枕套", "背景"):
+                if name in colors:
+                    color = colors[name]
+                    image = work / (color[1:] + ".png")
+                    if not image.exists():
+                        Image.new("RGB", (32, 32), color).save(image)
+                elif name in settings.get("images", {}):
+                    image = inputs / settings["images"][name]
+                else:
+                    continue
+                labels[name] = name
+                pairs.append((name, image))
+        if not pairs:
+            return "skipped", "未提供可处理的图层"
         output = work / "render.png"
 
         def log_photoshop_start():
             with store.database() as db:
-                store.event(db, job["id"], "正在调用 Photoshop，处理图层：" + "、".join(name for name, _ in pairs))
+                store.event(
+                    db,
+                    job["id"],
+                    "正在调用 Photoshop，处理图层：" + "、".join(labels[name] for name, _ in pairs),
+                )
 
-        skipped = render(source, output, pairs, colors=settings["colors"], skip_missing=True,
+        skipped = render(source, output, pairs, colors=colors, aliases=aliases, skip_missing=True,
                          export_mockup=not subject_only, export_subject=subject_only or not job["product_id"],
                          on_photoshop_start=log_photoshop_start,
                          on_processed=lambda: save_count(processed_count() + 1))
         if len(skipped) == len(pairs):
-            return "skipped", "模板没有可处理的对应图层，已跳过：" + "、".join(skipped)
+            return "skipped", "模板没有可处理的对应图层，已跳过：" + "、".join(labels.get(name, name) for name in skipped)
         subject = transparent_path(output)
         make_thumbnail(subject if subject_only else output, work / "thumb.png")
         (work / "thumb.png").replace(folder / "thumb.png")
@@ -174,12 +202,12 @@ def run_job(job, folder):
             subject.replace(folder / "subject.png")
         else:
             (folder / "subject.png").unlink(missing_ok=True)
-        processed = "、".join(name for name, _ in pairs if name not in skipped)
+        processed = "、".join(labels[name] for name, _ in pairs if name not in skipped)
         detail = "已生成：" + processed
         if not has_subject and not job["product_id"]:
             detail += "。模板缺少「主体」分组，仅生成合成图"
         if skipped:
-            detail += "。未找到对应图层，已跳过：" + "、".join(skipped)
+            detail += "。未找到对应图层，已跳过：" + "、".join(labels.get(name, name) for name in skipped)
         return "done", detail
 
 

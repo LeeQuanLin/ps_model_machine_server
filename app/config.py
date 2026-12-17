@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 TEMPLATES = ROOT / "templates"
+LAYER_CONFIG_PATH = Path(os.environ.get("LAYER_CONFIG_PATH", TEMPLATES / "layers.json")).resolve()
 DEFAULT_DETAIL_TEMPLATE = "详情页模板.psd"
 DETAIL_TEMPLATE = os.environ.get("DETAIL_PAGE_TEMPLATE", "").strip().replace("\\", "/") or DEFAULT_DETAIL_TEMPLATE
 DETAIL_TEMPLATE_NAMES = (

@@ -63,8 +63,14 @@ class ProductWorkflowTest(unittest.TestCase):
         source = BytesIO()
         Image.new("RGB", (8, 8)).save(source, "PNG")
         source.seek(0)
-        result = main.submit_sku(self.product_id, sku_id, name, template, "#ffffff", "#eeeeee",
-                                 a_image=UploadFile(source))
+        result = main.submit_sku_layers(
+            self.product_id,
+            sku_id,
+            name,
+            template,
+            {"b_side": "#ffffff", "background": "#eeeeee"},
+            {"a_side": UploadFile(source)},
+        )
         self.assertTrue(any(sku["id"] == sku_id.hex for sku in result["skus"]))
         return sku_id.hex
 

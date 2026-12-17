@@ -11,3 +11,5 @@ __pycache__/
 *.[pP][sS][dD].mockup.json
 *.[pP][sS][bB].mockup.json
 /.codex/
+/client/target/
+/dist/

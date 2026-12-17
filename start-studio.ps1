@@ -186,7 +186,7 @@ if names:
     }
 
     Write-Host "Restarting the project API and worker (queue: $queue)."
-    # Keep the web API available while a running render finishes, then restart everything.
+    # Keep the API available while a running render finishes, then restart everything.
     Stop-ProjectWorkers
     Stop-ProjectApi
 
@@ -195,8 +195,8 @@ if names:
     for ($i = 0; $i -lt 50; $i++) {
         if ($api.HasExited) { throw "API exited. See $logDir\api-$stamp.err.log" }
         try {
-            $page = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/" -TimeoutSec 2
-            if ($page.StatusCode -eq 200) { $ready = $true; break }
+            $health = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
+            if ($health.StatusCode -eq 200) { $ready = $true; break }
         } catch { Start-Sleep -Milliseconds 400 }
     }
     if (!$ready) { throw "API startup not confirmed. See $logDir\api-$stamp.err.log" }
@@ -209,7 +209,7 @@ if names:
     $lanAddresses = Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred -ErrorAction SilentlyContinue |
         Where-Object { $_.IPAddress -notmatch '^(127\.|169\.254\.)' } |
         Select-Object -ExpandProperty IPAddress -Unique
-    foreach ($address in $lanAddresses) { Write-Host "LAN URL: http://${address}:$Port/" }
+    foreach ($address in $lanAddresses) { Write-Host "LAN API URL: http://${address}:$Port" }
 
     $worker = Start-StudioProcess 'worker' @('-m','celery','-A','app.worker:celery','worker','--pool=solo',
         '--concurrency=1','-Q',$queue,"--hostname=$queue@%h",'-l','INFO')
@@ -241,7 +241,7 @@ else:
         throw "Worker PID $($worker.Id) has not confirmed queue $queue. See $workerLog"
     }
     Write-Host "Celery worker ready (PID $($worker.Id)) on $queue."
-    Write-Host "Full restart complete. Refresh the web page: http://127.0.0.1:$Port/"
+    Write-Host "Full restart complete. API ready at: http://127.0.0.1:$Port"
 } finally {
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

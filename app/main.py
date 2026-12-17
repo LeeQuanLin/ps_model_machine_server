@@ -1,3 +1,4 @@
+import json
 import logging
 import ntpath
 import os
@@ -8,7 +9,6 @@ import sqlite3
 import unicodedata
 from collections.abc import Iterable
 from contextlib import asynccontextmanager
-from html import escape
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 from threading import Event, Thread
@@ -16,18 +16,23 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from app import exports, products, store
-from app.config import DATA, QUEUE, ROOT, TOKEN, b_side_presets, detail_template, templates
+from app import exports, layers, products, store
+from app.config import (
+    DATA,
+    DETAIL_PAGE_SLICE_HEIGHT,
+    QUEUE,
+    TOKEN,
+    detail_template,
+    templates,
+)
 from app.storage_cleanup import CleanupBusy, CleanupGate, RESET_PATH, clear_workspace
 from app.worker import dispatch, release_inputs
 
-STATIC = ROOT / "app" / "static"
 LIMIT = 50 * 1024 * 1024
 INVALID_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -112,7 +117,7 @@ def purge_product_files(product_id):
 async def lifespan(app):
     if not TOKEN.strip():
         raise RuntimeError("请在 .env 中设置 PHOTOSHOP_API_TOKEN")
-    app.state.b_side_presets = b_side_presets()
+    layers.load_config()
     store.initialize()
     cleanup_output_trash()
     with store.database() as db:
@@ -150,18 +155,49 @@ async def protect(request: Request, call_next):
     return await call_next(request)
 
 
-@app.get("/", include_in_schema=False)
-def index(request: Request):
-    buttons = "".join(
-        f'<button type="button" class="swatch" data-color="{color}" '
-        f'title="{escape(name)}" aria-label="{escape(name)}"></button>'
-        for name, color in request.app.state.b_side_presets
-    )
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    return HTMLResponse(html.replace("<!-- B_SIDE_SWATCHES -->", buttons), headers={"Cache-Control": "no-cache"})
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "service": app.title,
+        "version": app.version,
+        "queue": QUEUE,
+    }
 
 
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+@app.get("/api/config")
+def get_config():
+    try:
+        layer_config = layers.load_config()
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    detail = detail_template()
+    return {
+        "version": app.version,
+        "queue": QUEUE,
+        "templates": list(templates()),
+        "detail_template": detail.name if detail else None,
+        "layers": [item.model_dump(mode="json") for item in layer_config.layers],
+        "max_upload_bytes": LIMIT,
+        "detail_page_slice_height": DETAIL_PAGE_SLICE_HEIGHT,
+    }
+
+
+@app.get("/api/layers")
+def get_layers():
+    try:
+        return layers.load_config().model_dump(mode="json")
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.put("/api/layers")
+def update_layers(config: layers.LayerConfig):
+    try:
+        saved = layers.save_config(config)
+    except OSError as exc:
+        raise HTTPException(503, f"无法保存图层配置：{exc}") from exc
+    return saved.model_dump(mode="json")
 
 
 @app.get("/api/templates")
@@ -325,17 +361,60 @@ def delete_product(product_id: UUID):
     return {"deleted": True, "cleanup_pending": not purge_product_files(product_id.hex)}
 
 
-@app.post("/api/products/{product_id}/skus/{sku_id}", status_code=202)
-def submit_sku(
-    product_id: UUID,
-    sku_id: UUID,
-    sku_name: Annotated[str, Form()],
-    template: Annotated[str, Form()],
-    b_color: Annotated[str, Form()],
-    background_color: Annotated[str, Form()],
-    a_image: Annotated[UploadFile | None, File()] = None,
-    pillow_image: Annotated[UploadFile | None, File()] = None,
-):
+def dynamic_layer_settings(folder, configured_layers, color_values, image_uploads):
+    by_key = {layer.key: layer for layer in configured_layers}
+    unknown_colors = [key for key in color_values if key not in by_key or by_key[key].kind != "color"]
+    if unknown_colors:
+        raise HTTPException(422, "包含未配置或非颜色类型的图层：" + "、".join(unknown_colors))
+    unknown_images = [key for key in image_uploads if key not in by_key or by_key[key].kind != "image"]
+    if unknown_images:
+        raise HTTPException(422, "包含未配置或非图片类型的图层：" + "、".join(unknown_images))
+
+    snapshot = []
+    images = {}
+    colors = {}
+    for layer in configured_layers:
+        if layer.kind == "color":
+            raw_color = color_values.get(layer.key)
+            if raw_color is None or not str(raw_color).strip():
+                if layer.required:
+                    raise HTTPException(422, f"请为「{layer.label}」选择颜色")
+                continue
+            color = str(raw_color).strip().lower()
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise HTTPException(422, f"图层「{layer.label}」颜色应为六位十六进制色值")
+            colors[layer.target] = color
+            snapshot.append({
+                "key": layer.key,
+                "label": layer.label,
+                "target": layer.target,
+                "aliases": list(layer.aliases),
+                "kind": "color",
+                "color": color,
+            })
+        else:
+            upload = image_uploads.get(layer.key)
+            if upload is None:
+                if layer.required:
+                    raise HTTPException(422, f"请上传「{layer.label}」图片")
+                continue
+            saved_name = save_image(upload, folder, layer.key)
+            images[layer.target] = saved_name
+            snapshot.append({
+                "key": layer.key,
+                "label": layer.label,
+                "target": layer.target,
+                "aliases": list(layer.aliases),
+                "kind": "image",
+                "file": saved_name,
+            })
+    if not snapshot:
+        raise HTTPException(422, "请至少配置一个要替换的图层")
+    return {"layers": snapshot, "images": images, "colors": colors}
+
+
+def submit_sku_layers(product_id: UUID, sku_id: UUID, sku_name: str, template: str,
+                      color_values: dict[str, str], image_uploads: dict[str, UploadFile]):
     name = product_name(sku_name, "SKU 名")
     product = get_product(product_id)
     if any(sku["id"] == sku_id.hex for sku in product["skus"]):
@@ -347,12 +426,16 @@ def submit_sku(
         raise HTTPException(422, "templates 目录中没有可用的样机模板")
     if template not in {"random", "sequential"} and template not in available:
         raise HTTPException(422, "请选择一个样机模板")
+    try:
+        configured_layers = layers.load_config().layers
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
     batch = uuid4().hex
     folder = DATA / "inputs" / batch
     folder.mkdir()
     inserted = False
     try:
-        settings = layer_settings(folder, a_image, pillow_image, b_color, background_color)
+        settings = dynamic_layer_settings(folder, configured_layers, color_values, image_uploads)
         result, inserted = products.add_sku(product_id.hex, sku_id.hex, batch, name, template,
                                             available, settings)
         return result
@@ -365,6 +448,49 @@ def submit_sku(
     finally:
         if not inserted:
             shutil.rmtree(folder)
+
+
+@app.post("/api/products/{product_id}/skus/{sku_id}", status_code=202)
+async def submit_sku(product_id: UUID, sku_id: UUID, request: Request):
+    form = await request.form()
+    sku_name = form.get("sku_name")
+    template = form.get("template")
+    if not isinstance(sku_name, str) or not isinstance(template, str):
+        raise HTTPException(422, "请填写 SKU 名并选择样机模板")
+
+    color_values: dict[str, str] = {}
+    image_uploads: dict[str, UploadFile] = {}
+
+    raw_colors = form.get("colors")
+    if raw_colors is not None and str(raw_colors).strip():
+        try:
+            parsed = json.loads(str(raw_colors))
+        except json.JSONDecodeError as exc:
+            raise HTTPException(422, "colors 字段必须是有效的 JSON 对象") from exc
+        if not isinstance(parsed, dict):
+            raise HTTPException(422, "colors 字段必须是 JSON 对象")
+        for key, value in parsed.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise HTTPException(422, "colors 字段的键值必须为字符串")
+            color_values[key] = value
+
+    # Backwards-compatible legacy form fields (b_color / background_color / a_image / pillow_image).
+    if "b_color" in form and "b_side" not in color_values:
+        color_values["b_side"] = str(form["b_color"])
+    if "background_color" in form and "background" not in color_values:
+        color_values["background"] = str(form["background_color"])
+
+    legacy_file_map = {"a_image": "a_side", "pillow_image": "pillow"}
+    for field_name, value in form.multi_items():
+        if not hasattr(value, "file"):
+            continue
+        if field_name.startswith("file:"):
+            layer_key = field_name[5:]
+            image_uploads[layer_key] = value
+        elif field_name in legacy_file_map and legacy_file_map[field_name] not in image_uploads:
+            image_uploads[legacy_file_map[field_name]] = value
+
+    return submit_sku_layers(product_id, sku_id, sku_name, template, color_values, image_uploads)
 
 
 @app.put("/api/products/{product_id}/save", status_code=202)
